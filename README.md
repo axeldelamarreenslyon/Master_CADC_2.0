@@ -8,7 +8,10 @@ This pipeline processes CAD-C data from Oxford Nanopore sequencing. It splits ea
 - **Tables for quantification**: direct-neighbour mononucleosome pairs, insert-size distribution and the number of fragments per read
 
 The commands below are run in order from the project folder.
-
+Once all the steps are setup, one can simply run 
+```bash
+source process.txt
+```
 ---
 
 ## Requirements
