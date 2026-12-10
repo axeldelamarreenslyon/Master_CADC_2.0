@@ -1,0 +1,301 @@
+#This pipeline processes cad-c data from nanopore to break up fastq reads into individual nucleosomes, while retaining read ID of interacting nucs. 
+
+lastdb Oligo_index/DNABarcode.txt Oligo_index/DNABarcode.txt
+
+# uses file DNABarcode in Oligo_index folder 
+#>cad_C1
+#GTCGCCTACCTACGCGCGTAGGTAGGCGAC
+#>Nano_Y
+#CCTGTACTTCGTTCAGTTACGTATTGCT
+
+
+cat fastq/*.fastq.gz > fastq/allreads.fastq.gz
+gunzip fastq/allreads.fastq.gz
+		
+
+# lastal needs fastq file in Fastq folder
+# maf_bcs split parses maf file from last 
+
+
+cat fastq/*.fastq | parallel --pipe  --recstart '\n@' -N10000  lastal -Q 1 Oligo_index/DNABarcode.txt  > out
+
+perl SCRIPTS/maf_bcsplit_IW.pl out | grep + > maf_out_plus.txt
+
+
+# sort file according to read ID and then by the position of linker in column 4; then use awk to extract read ID, linker start, linker end and read length
+
+sort  -t',' -k1,1 -k4,4n  maf_out_plus.txt | awk -F, -v OFS='\t' '{print $1,$4,$5,$7}'> maf_linkers.txt
+
+
+
+#insert extra line so that read end is captured in data (no linkers are found at ends) this compares each line, if subsequent read ID is different it will print read ID and read end position. This will be appended to end of input file with >>
+
+mawk 'id != $1 {print id,pv2,pv2,pv2} {id=$1; pv2=$4}' maf_linkers.txt | sed 's/ /\t/g'  >> maf_linkers1.txt
+
+
+cat maf_linkers.txt maf_linkers1.txt > maf_linkers2.txt
+
+#sort the file again
+
+sort -k1,1 -k2,2n  maf_linkers2.txt > sortedMAF_linkers.txt
+
+
+#use awk to check if subsequent lines have same read ID; if they do, the linker end position of top line is subtracted from the linker beginning position of bottom line. Insert sizes are selected as between 13 and 1000nt. 
+
+mawk 'id==$1 {print id,pv,$2,$2-pv} {id=$1; pv=$3}' sortedMAF_linkers.txt | mawk '$4 > 12 && $4 < 1001' | sed 's/ /\t/g' > maf_nucs.txt
+
+
+#use awk to produce a freq table of insert sizes (between linkers)
+
+mawk -F '\t' '{freq[$4]++} END{for (i in freq) print i, freq[i]}' maf_nucs.txt | sort -k1,1n > insert_freq.txt
+
+#use awk to make a GTF table for use with seqkit
+
+mawk -v OFS='\t' '{print $1,"cad_C","nuc",$2,$3,$6=".",$7="+",$8=".",$9="."}' maf_nucs.txt > GTF_maf_nucs.txt
+
+#Make frequency table of number of inserts (e.g. nucs) per read
+cut -f1 <  GTF_maf_nucs.txt | uniq -c | awk -F ' ' '{freq[$1]++} END{for (i in freq) print i, freq[i]}'| sort -t'\t' -k1,1n -k2,1n  > read_ID_countsq.txt
+
+
+# split file int 5 parts as it's too big to run in seqkit
+
+gsplit -n 5 GTF_maf_nucs.txt
+
+seqkit subseq --gtf xaa fastq/allreads.fastq > Maf_outa.fastq
+seqkit subseq --gtf xab fastq/allreads.fastq > Maf_outb.fastq
+seqkit subseq --gtf xac fastq/allreads.fastq > Maf_outc.fastq
+seqkit subseq --gtf xad fastq/allreads.fastq > Maf_outd.fastq
+seqkit subseq --gtf xae fastq/allreads.fastq > Maf_oute.fastq
+
+
+cat Maf_out*.fastq > Maf_nucs.fastq
+
+mawk 'NR%4==1{sub(/_.*/,"")} {print}' Maf_nucs.fastq > trim_Maf_nucs.fastq
+
+minimap2 -x map-ont -a --secondary=no -t 20 sacCer3.fa Maf_nucs.fastq | samtools view -F 2048 -b | samtools sort -@16 > alignment.bam
+
+bedtools bamtobed -i alignment.bam | mawk '$5 > 40' | sed 's/_\([0-9]*-[0-9]*:[-+]\)/ \1/' | parsort -k4,4 -k1,1 -k2,2n > alignment_q40.bed
+
+sort -k4,4 -k5,5n alignment_q40.bed | \
+mawk '{
+    if ($4 != curread && NR > 1) {
+        n = cnt
+        half = int(n/2)
+        is_hp = (n >= 3)
+        for (i=1; i<=half && is_hp; i++) {
+            j = n-i+1
+            start_ok = (start[i] >= start[j]-10 && start[i] <= start[j]+10)
+            end_ok   = (end[i]   >= end[j]-10   && end[i]   <= end[j]+10)
+            if (chr[i]!=chr[j] || strand[i]==strand[j] || !(start_ok || end_ok)) is_hp=0
+        }
+        limit = is_hp ? int((n+1)/2) : n
+        for (i=1; i<=limit; i++) print buf[i]
+        for (i=1; i<=n; i++) delete buf[i]
+        cnt=0
+    }
+    curread=$4; cnt++
+    buf[cnt]=$0; chr[cnt]=$1; start[cnt]=$2; end[cnt]=$3; strand[cnt]=$7
+}
+END {
+    n=cnt; half=int(n/2); is_hp=(n>=3)
+    for (i=1; i<=half && is_hp; i++) {
+        j=n-i+1
+        start_ok = (start[i] >= start[j]-10 && start[i] <= start[j]+10)
+        end_ok   = (end[i]   >= end[j]-10   && end[i]   <= end[j]+10)
+        if (chr[i]!=chr[j] || strand[i]==strand[j] || !(start_ok || end_ok)) is_hp=0
+    }
+    limit = is_hp ? int((n+1)/2) : n
+    for (i=1; i<=limit; i++) print buf[i]
+}' > alignment_clean.bed
+
+
+####
+
+mawk -F'\t' 'BEGIN{OFS="\t"} {
+  split($4, b, " ")        # b[1]=UUID , b[2]="655-793:+"
+  split(b[2], c, /[-:]/)   # c[1]=655 , c[2]=793 , c[3]=+ or -
+  # chr, start, end, read(UUID), query_start, query_end, strand
+  print $1, $2, $3, b[1], c[1], c[2], $6
+}' alignment_clean.bed | parsort -t$'\t' -k4,4 -k5,5n > alignment_dedup.split.s.bed
+
+
+## calculate lenght and midpoint 
+
+mawk '{gsub(/-/, "_", $4); print $1 "\t" $2 "\t" $3 "\t" $3-$2 "\t" $2+int(($3-$2)/2) "\t" $4 "\t" $5 "\t" $6 "\t" $7}' alignment_dedup.split.s.bed > read_info.txt
+
+
+# make pairs of consecutive fragment on one nanopore read
+
+mawk -F'\t' '
+NR == 1 {
+    prev = $0
+    prev_key = $6
+    next
+}
+{
+    if ($6 == prev_key) {
+        print prev "\t" $0
+    }
+    prev = $0
+    prev_key = $6
+}
+' read_info.txt > paired.bed
+
+
+#### LINKER FILTER
+# make sure that the two member of the pair are consecutive on the longread
+
+mawk '($16 - $8 >= 29) && ($16 - $8 <= 31)' paired.bed > paired.linkfilt.bed
+
+# mawk '($16 - $8 < 29) || ($16 - $8 > 31)' paired.bed > paired.BAD.linkfilt.bed
+
+
+# select direct neighbors, that have mono nucleosome size fragments. This will be used for quantifications.
+mawk '($1==$10 && $4>=140 && $4<=200 && $13>=140 && $13<=200) {print $0 "\t" $14-$5}' paired.linkfilt.bed > pairwise.mono.bed
+
+
+# Adjust the midpoint for reads that are > 260 bp. This will ne used to produce the maps and refine the interaction matrices.
+
+awk 'BEGIN {OFS="\t"} {
+    if ($4 < 260) {
+        # Keep $5 as is
+    } else {
+        if ($9 == "+") {
+            $5 = $2 + 83
+        } else {
+            $5 = $3 - 83
+        }
+    }
+    print
+}' paired.linkfilt.bed > paired.adjust1st.bed 
+
+awk 'BEGIN {OFS="\t"} {
+    if ($13 < 260) {
+        # Keep $14 as is
+    } else {
+        if ($18 == "+") {
+            $14 = $11 + 83
+        } else {
+            $14 = $12 - 83
+        }
+    }
+    print
+}' paired.adjust1st.bed  > paired.adjusted.bed 
+
+
+### PROCESSES TO MAKE THE MAPS
+
+# process to make the .hic map
+
+mawk '{print $4, $1, $5, 1, $13, $10, $14, 2}' paired.adjusted.bed > paired.adjusted.bed.juicer 
+mawk '$2 > $6 {print $5,$6,$7,$8,$1,$2,$3,$4,$9} $2<=$6 {print}' paired.adjusted.bed.juicer | parsort -k2,2d -k6,6d > paired.adjusted.bed.s.juicer
+
+# process to make the .mcool map
+
+mawk '{print $1 "\t" $5 "\t" $10 "\t" $14}' paired.adjusted.bed > pairs.adjusted
+bedtools makewindows -g YOURPATHsacCer2.chrsize3.txt -w 5 > bins.5.txt
+cooler cload pairs -c1 1 -p1 2 -c2 3 -p2 4 bins.5.txt pairs.adjusted directneighboor.adjusted.cool
+cooler zoomify -r 5N directneighboor.adjusted.cool
+
+
+
+bedtools makewindows -g YOURPATHsacCer2.chrsize3.txt -w 10 > bins.10.txt
+cooler cload pairs -c1 1 -p1 2 -c2 3 -p2 4 bins.10.txt pairs.adjusted directneighboor.adjusted.10.cool
+cooler zoomify -r 10N directneighboor.adjusted.10.cool
+
+
+java -Xmx16g -jar YOURPATH/juicer/CPU/common/juicer_tools.jar pre paired.adjusted.bed.s.juicer $(basename $(pwd)).DN.hic sacCer3 -r 10,25,33,50,75,100,150,200,300,400,500,1000,2500,5000,7500,10000,15000,20000,30000,50000,100000,250000,500000,1000000
+
+#####
+
+python Readinfobed--pairs--CADC.py
+
+sed "s/'//g" read_info.txt.juicer | awk '{$1=$1; print}' > read_info.txt.sed.juicer 
+
+awk '$2 > $6 {print $5,$6,$7,$8,$1,$2,$3,$4,$9} $2<=$6 {print}' read_info.txt.sed.juicer | parsort -k2,2d -k6,6d > read_info.s.juicer
+
+java -Xmx16g -jar YOURPATH/juicer/CPU/common/juicer_tools.jar pre read_info.s.juicer $(basename $(pwd)).PCPL.hic sacCer3 -r 10,25,33,50,75,100,150,200,300,400,500,1000,2500,5000,7500,10000,15000,20000,30000,50000,100000,250000,500000,1000000
+
+
+#----------
+
+awk -F' ' '{print $2 "\t" $3 "\t" $6 "\t" $7 "\t"}'  read_info.txt.sed.juicer > pairs 
+
+bedtools makewindows -g sacCer2.chrsize3.txt -w 5 > bins.5.txt
+
+cooler cload pairs -c1 1 -p1 2 -c2 3 -p2 4 bins.5.txt pairs extr.cool 
+
+cooler zoomify -r 5N extr.cool
+
+
+#########################
+
+#### SISTER NUCLEOSOME LIGATION SCORE
+# identify the long reads that contain overlapping nucleosome, revealing sister chromatid ligation
+
+#########################
+
+mawk '($1==$10) {print $1 "\t" $2 "\t" $3 "\t" $10 "\t" $11 "\t" $12}' paired.linkfilt.bed > pariwise.bed
+
+rg -v -e '2micron' -e 'chrM' pariwise.bed > pairwise.cln.bed
+
+bedtools overlap -i pairwise.cln.bed -cols 2,3,5,6 >  pairwise.olp.bed
+
+
+
+# select all overlaps
+mawk '$1 == $4 && $7 > 3' pairwise.olp.bed > allolp.bed
+
+#calculate overlap percent:
+#
+#Prints first 8 columns as-is, then adds 4 calculated columns:
+#
+#     Column 8  : $3-$2 = length of first region
+#     Column 9  : $6-$5 = length of second region
+#     Column 10 : int((($3-$2)+($6-$5))/2) = mean length (rounded down)
+#     Column 11 : mean length / $7 = ratio of mean length to overlap size
+
+mawk '{print $1 "\t" $2 "\t" $3 "\t" $4 "\t" $5 "\t" $6 "\t" $7 "\t" $3-$2 "\t" $6-$5 "\t" int((($3-$2)+($6-$5))/2) "\t"  int((($3-$2)+($6-$5))/2)/$7 }' allolp.bed > olp.pct.bed
+     
+
+# counterselect agains overlap = mean size:
+#Filters rows where: 
+#
+#     $11 <= 0.98 || $11 >= 1.02 : ratio not ~1 (excludes near-identical fragments)
+#     $7 > 15  : overlap > 15 bp
+#     $8 100–1000 bp : first region
+#     $9 100–1000 bp : second region
+     
+mawk '(($11 <= 0.98 || $11 >= 1.02) && $7 > 15 && $8 >= 100 && $8 <= 1000 && $9 >= 100 && $9 <= 1000)' olp.pct.bed > olp.pct.filt.bed
+
+
+# Extract the actual overlap:
+#    start = ($2 > $5 ? $2 : $5)  
+#         Takes the maximum  of the two start positions
+#         If region1 starts at position 100 and region2 starts at 150, overlap starts at 150
+#    end = ($3 < $6 ? $3 : $6)  
+#         Takes the minimum  of the two end positions
+#         If region1 ends at position 500 and region2 ends at 400, overlap ends at 400
+#    print $1 "\t" start "\t" end  
+#         Outputs: chromosome/contig (column 1), overlap start, overlap end
+             
+awk '{start = ($2 > $5 ? $2 : $5); end = ($3 < $6 ? $3 : $6); print $1 "\t" start "\t" end}' olp.pct.filt.bed > real-olp4.bed
+
+## Go to profile
+parsort -k 1,1 real-olp4.bed > real-olp4.s.bed
+mawk '($2>1)' real-olp4.s.bed > real-olp4.sf.bed
+bedtools genomecov -i real-olp4.sf.bed -g sacCer2.chrsize3.txt -bg > real-olp4.bedgraph
+bedgraphtobigwig real-olp4.bedgraph sacCer2.chrsize3.txt real-olp4.bigwig
+
+
+
+mawk -v n="$(wc -l < read_info.txt)" '{print $1 "\t" $2 "\t" $3 "\t" $4/(n/1000000)}' real-olp4.bedgraph > real-olp4.cpm.bedgraph
+
+bedgraphtobigwig real-olp4.cpm.bedgraph sacCer2.chrsize3.txt real-olp4.cpm.bigwig
+
+
+##### QUANTIFICATIONS N to Ntrans vs N to N+1
+
+# use the script python nuc_neighbour_interactions.py by following its instructions
+# you will need some bed files, Centromeres and Mcd1 stringent peak calling are provided
+
